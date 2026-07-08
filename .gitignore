@@ -1,0 +1,12 @@
+# This is a read-only code showcase — no build/runtime artifacts belong here.
+__pycache__/
+*.pyc
+*.pyo
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+.DS_Store
+*.log
+node_modules/
