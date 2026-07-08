@@ -1,53 +1,53 @@
-# Architecture
+# Архитектура
 
-This document describes the design of the deployment platform the
-[code samples](./README.md) are drawn from. It is written to give a reviewer
-enough context to judge the code without access to the full private system.
+Этот документ описывает устройство платформы для деплоя, из которой взяты
+[примеры кода](./README.md). Он написан так, чтобы дать ревьюеру достаточно
+контекста для оценки кода без доступа ко всей приватной системе.
 
-> **Scope note.** Auth internals, billing, infrastructure manifests, and secrets
-> are intentionally omitted. What is described here is the deployment core:
-> repository detection, image building, and rollout to Kubernetes.
+> **Про объём.** Внутренности авторизации, биллинг, инфраструктурные манифесты и
+> секреты намеренно опущены. Здесь описано ядро деплоя: детекция репозитория,
+> сборка образа и раскатка в Kubernetes.
 
 ---
 
-## 1. System overview
+## 1. Обзор системы
 
-The platform is a self-service PaaS: a user connects a Git repository and the
-system takes it from source to a running, publicly-reachable service without the
-user writing any Kubernetes YAML.
+Платформа — это self-service PaaS: пользователь подключает Git-репозиторий, и
+система проводит его от исходников до работающего, публично доступного сервиса,
+не заставляя писать ни строчки Kubernetes YAML.
 
 ```
-   git push / "Deploy" click
+   git push / клик «Deploy»
             │
             ▼
-   ┌─────────────────────┐     clone repo
+   ┌─────────────────────┐     клонирование репо
    │  FastAPI  (api/)    │─────────────────────────────┐
-   │  auth · ownership   │                              ▼
+   │  auth · владение    │                              ▼
    │  deployments API    │                   ┌──────────────────────────┐
-   └─────────┬───────────┘                   │  Detection (detection/)  │
-             │ enqueue build (Redis)         │  language → framework    │
-             ▼                               │  → entrypoint → resources│
-   ┌─────────────────────┐                   │  → env → security scan   │
-   │ Build Controller    │◀──── manifest ────│  (+ optional AI summary) │
+   └─────────┬───────────┘                   │  Детекция (detection/)   │
+             │ билд в очередь (Redis)         │  язык → фреймворк        │
+             ▼                                │  → entrypoint → ресурсы  │
+   ┌─────────────────────┐                   │  → env → скан секретов   │
+   │ Build Controller    │◀──── манифест ────│  (+ опц. AI-резюме)      │
    │ (build/)            │                   └──────────────────────────┘
-   │ • concurrency limit │
-   │ • Kaniko K8s Job    │  image → registry
-   │   per build         │─────────────────────────────┐
+   │ • лимит concurrency │
+   │ • Kaniko K8s Job    │  образ → registry
+   │   на каждый билд    │─────────────────────────────┐
    └─────────┬───────────┘                              ▼
-             │ status: success               ┌──────────────────────────┐
+             │ статус: success               ┌──────────────────────────┐
              ▼                                │  K8s Deploy (infra/)     │
-   deploy_worker picks up ───────────────────▶│  Deployment + Service    │
+   deploy_worker забирает ───────────────────▶│  Deployment + Service    │
                                               │  + Nginx Ingress         │
-                                              │  create-or-patch (idem.) │
+                                              │  create-or-patch (идемп.)│
                                               └──────────────────────────┘
                                                          │
                                                          ▼
-                                              service live at
+                                              сервис доступен по адресу
                                               http://<slug>.<domain>
 ```
 
-Every deployment moves through an explicit state machine that is **persisted in
-PostgreSQL**, never held only in memory:
+Каждый деплой проходит через явный конечный автомат, состояние которого
+**хранится в PostgreSQL** и никогда не живёт только в памяти:
 
 ```
 pending → queued → building → deploying → running
@@ -56,55 +56,55 @@ pending → queued → building → deploying → running
                   build_timeout    failed
 ```
 
-Because state lives in the database, the whole system is safe across process
-restarts — no build is lost or double-processed.
+Поскольку состояние живёт в базе, вся система переживает перезапуски процессов —
+ни одна сборка не теряется и не обрабатывается дважды.
 
 ---
 
-## 2. Components
+## 2. Компоненты
 
-| Component | Directory | Responsibility |
-| --------- | --------- | -------------- |
-| **API** | `api/` | FastAPI async endpoints. Every query is scoped by `owner_id` for tenant isolation. |
-| **Detection** | `detection/` | Static, heuristics-first analysis of a cloned repo, producing a *Project Manifest*. |
-| **Build Controller** | `build/` | Background loop that enforces build concurrency and runs one Kaniko K8s Job per build. |
-| **Infra** | `infra/` | Thin, idempotent wrapper over the Kubernetes Python client. |
-| **Models** | `models/` | SQLAlchemy 2.0 typed models — the persisted shape of projects, deployments, resources. |
-| **Utils** | `utils/` | Small deterministic helpers (DNS-safe slugs, namespace/URL generation). |
+| Компонент | Директория | Ответственность |
+| --------- | ---------- | --------------- |
+| **API** | `api/` | Асинхронные эндпоинты FastAPI. Каждый запрос ограничен по `owner_id` для изоляции арендаторов. |
+| **Детекция** | `detection/` | Статический, heuristics-first анализ склонированного репо, порождающий *Project Manifest*. |
+| **Build Controller** | `build/` | Фоновый цикл, держащий лимит одновременных сборок и запускающий по одному Kaniko K8s Job на сборку. |
+| **Infra** | `infra/` | Тонкая идемпотентная обёртка над Kubernetes Python client. |
+| **Models** | `models/` | Типизированные модели SQLAlchemy 2.0 — сохранённая форма проектов, деплоев, ресурсов. |
+| **Utils** | `utils/` | Небольшие детерминированные хелперы (DNS-безопасные слаги, генерация namespace/URL). |
 
 ---
 
-## 3. Detection pipeline
+## 3. Пайплайн детекции
 
-Detection is **heuristics-first**: deterministic file/content inspection produces
-the manifest, and an LLM is only ever an *optional, non-fatal supplement* that
-explains findings but never overrides them.
+Детекция работает **heuristics-first**: детерминированный анализ файлов и их
+содержимого порождает манифест, а LLM всегда лишь *опциональное, не критичное
+дополнение*, которое поясняет находки, но никогда их не переопределяет.
 
 ```
 analyze_repository(repo_path)
-  1. detect_language()        — Python / Node.js / Go from marker files
+  1. detect_language()        — Python / Node.js / Go по файлам-маркерам
   2. detect_framework()       — FastAPI / Flask / Express / Gin / ...
-  3. detect_entrypoint()      — main.py / package.json scripts / main.go
+  3. detect_entrypoint()      — main.py / скрипты package.json / main.go
   4. detect_resources()       — PostgreSQL / Redis / SQLite / RabbitMQ / Kafka
-  5. detect_env_vars()        — .env files → resource hints
-  6. analyze_dockerfile()     — base image, exposed ports, ENV
-  7. detect_monorepo()        — docker-compose / multi-Dockerfile / /services/
-  8. scan_security()          — regex-based hardcoded-secret detection
-  9. _generate_warnings()     — structural + security warnings
- 10. [optional] AI explanation — only if OPENAI_API_KEY is set
+  5. detect_env_vars()        — .env файлы → подсказки о ресурсах
+  6. analyze_dockerfile()     — базовый образ, открытые порты, ENV
+  7. detect_monorepo()        — docker-compose / несколько Dockerfile / /services/
+  8. scan_security()          — поиск захардкоженных секретов по regex
+  9. _generate_warnings()     — структурные предупреждения + по безопасности
+ 10. [опционально] AI-пояснение — только если задан OPENAI_API_KEY
 ```
 
-All blocking file I/O runs in an executor so the event loop stays responsive.
-See [`detection/analyzer.py`](./detection/analyzer.py) for the orchestrator and
-[`detection/language_detector.py`](./detection/language_detector.py) for a
-representative detector.
+Весь блокирующий файловый I/O выполняется в executor, поэтому event loop остаётся
+отзывчивым. Оркестратор — в [`detection/analyzer.py`](./detection/analyzer.py),
+характерный детектор — в
+[`detection/language_detector.py`](./detection/language_detector.py).
 
 ---
 
 ## 4. Project Manifest
 
-The pipeline's output is a single JSON document that drives everything
-downstream (build args, resource provisioning, warnings shown to the user):
+Результат пайплайна — единый JSON-документ, который управляет всем, что идёт
+дальше (аргументы сборки, провизионинг ресурсов, предупреждения пользователю):
 
 ```json
 {
@@ -136,75 +136,75 @@ downstream (build args, resource provisioning, warnings shown to the user):
 }
 ```
 
-### Warning codes
+### Коды предупреждений
 
-| Code | Meaning | Severity |
-| ---- | ------- | -------- |
-| `UNKNOWN_LANGUAGE` | Language could not be determined | high |
-| `NO_ENTRYPOINT` | No runnable entrypoint found | high |
-| `NO_DOCKERFILE` | No Dockerfile — one is generated automatically | low |
-| `SQLITE_DETECTED` | Local file DB; data lost on restart | medium |
-| `SQLITE_NO_SCALE` | SQLite forces max 1 replica | medium |
-| `SECRETS_IN_CODE` | Private keys / tokens found in source | high |
+| Код | Значение | Severity |
+| --- | -------- | -------- |
+| `UNKNOWN_LANGUAGE` | Язык не удалось определить | high |
+| `NO_ENTRYPOINT` | Не найдена точка запуска | high |
+| `NO_DOCKERFILE` | Dockerfile нет — генерируется автоматически | low |
+| `SQLITE_DETECTED` | Локальная файловая БД; данные теряются при перезапуске | medium |
+| `SQLITE_NO_SCALE` | SQLite ограничивает до 1 реплики | medium |
+| `SECRETS_IN_CODE` | В исходниках найдены приватные ключи / токены | high |
 
-### SQLite policies
+### Политики SQLite
 
-SQLite is allowed but constrained, and the user chooses how to handle it:
+SQLite разрешён, но с ограничениями, и пользователь сам выбирает, как с ним быть:
 
-| Policy | Behaviour | Scaling |
-| ------ | --------- | ------- |
-| `no_persist` | Data not kept between restarts | max 1 replica |
-| `persistent_volume` | Data kept, single instance | max 1 replica |
-| `migrate_pg` | Migrate to PostgreSQL (recommended) | up to 10 replicas |
+| Политика | Поведение | Масштабирование |
+| -------- | --------- | --------------- |
+| `no_persist` | Данные не сохраняются между перезапусками | максимум 1 реплика |
+| `persistent_volume` | Данные сохраняются, один инстанс | максимум 1 реплика |
+| `migrate_pg` | Миграция на PostgreSQL (рекомендуется) | до 10 реплик |
 
 ---
 
-## 5. Build & rollout
+## 5. Сборка и раскатка
 
-1. The API enqueues a build task in Redis and creates a `Deployment` row
+1. API ставит задачу сборки в Redis и создаёт строку `Deployment`
    (`status = queued`).
-2. The **Build Controller** ([`build/build_controller.py`](./build/build_controller.py))
-   ticks on an interval. It starts new builds only while the number of
-   `running` `BuildJob` rows is below `BUILD_MAX_CONCURRENT` — concurrency is
-   counted **from the database**, so the limit holds across restarts.
-3. Each build is a **Kaniko Job** in a dedicated K8s namespace (daemonless,
-   in-cluster image builds). The controller polls each Job and translates its
-   terminal state into DB state, then deletes the finished Job.
-4. On build success, the deploy worker applies the workload to Kubernetes via
-   [`infra/k3s_service.py`](./infra/k3s_service.py): a `Deployment`, a
-   `ClusterIP` `Service`, and an Nginx `Ingress` — each written **idempotently**
-   (`409 → patch`, `404 → ignore on delete`) so retries and redeploys are safe.
+2. **Build Controller** ([`build/build_controller.py`](./build/build_controller.py))
+   тикает по интервалу. Он стартует новые сборки, только пока число строк
+   `BuildJob` со статусом `running` меньше `BUILD_MAX_CONCURRENT` — concurrency
+   считается **из базы данных**, поэтому лимит держится и после перезапусков.
+3. Каждая сборка — это **Kaniko Job** в выделенном K8s-namespace (сборка образов
+   внутри кластера, без демона). Контроллер опрашивает каждую Job, переводит её
+   терминальное состояние в состояние в БД и удаляет завершённую Job.
+4. При успешной сборке deploy-воркер применяет нагрузку в Kubernetes через
+   [`infra/k3s_service.py`](./infra/k3s_service.py): `Deployment`, `ClusterIP`
+   `Service` и Nginx `Ingress` — каждый пишется **идемпотентно**
+   (`409 → патч`, `404 → игнор при удалении`), поэтому ретраи и передеплои
+   безопасны.
 
 ---
 
-## 6. Data model
+## 6. Модель данных
 
-Deployments are typed SQLAlchemy 2.0 models
-([`models/deployment.py`](./models/deployment.py)). Key relationships:
+Деплои — это типизированные модели SQLAlchemy 2.0
+([`models/deployment.py`](./models/deployment.py)). Ключевые связи:
 
 ```
 Project 1───N Deployment 1───N AIHint
    │              │
-   │              └── service_id → ProjectService  (monorepo: which service)
-   └── owner_id → User                             (tenant isolation)
+   │              └── service_id → ProjectService  (monorepo: какой сервис)
+   └── owner_id → User                             (изоляция арендаторов)
 ```
 
-`ON DELETE CASCADE` from project to deployment, `SET NULL` from a deleted
-service to its deployments, and `cascade="all, delete-orphan"` from a
-deployment to its AI hints keep referential integrity without orphan rows.
+`ON DELETE CASCADE` от проекта к деплою, `SET NULL` от удалённого сервиса к его
+деплоям и `cascade="all, delete-orphan"` от деплоя к его AI-подсказкам держат
+ссылочную целостность без «осиротевших» строк.
 
 ---
 
-## 7. Design principles worth noticing
+## 7. Принципы дизайна, на которые стоит обратить внимание
 
-- **Async-first, event loop stays clean.** Blocking work (file I/O, the K8s
-  client) is dispatched with `run_in_executor`, never awaited on the loop.
-- **Idempotent infrastructure.** Every K8s write is create-or-patch — safe to
-  re-run, which matters for retries and redeploys.
-- **State lives in the database.** Concurrency, status, and logs are all
-  persisted; a restart never loses or double-processes work.
-- **Graceful degradation.** The AI step sits behind a feature flag and is
-  wrapped so any failure is logged and ignored — the core pipeline never
-  depends on it.
-- **Defensive parsing.** File readers catch `OSError` / decode / JSON errors and
-  return `None` rather than crashing a whole detection run.
+- **Async-first, event loop остаётся чистым.** Блокирующая работа (файловый I/O,
+  K8s-клиент) уходит через `run_in_executor`, а не ожидается на самом loop.
+- **Идемпотентная инфраструктура.** Любая запись в K8s — это create-or-patch,
+  безопасно перезапускать, что важно для ретраев и передеплоев.
+- **Состояние живёт в базе.** Concurrency, статус и логи — всё хранится;
+  перезапуск никогда не теряет и не обрабатывает работу дважды.
+- **Мягкая деградация.** Шаг с AI спрятан за фиче-флагом и обёрнут так, что любая
+  ошибка логируется и игнорируется — ядро пайплайна от него не зависит.
+- **Защищённый парсинг.** Чтение файлов ловит `OSError` / ошибки декодирования /
+  JSON и возвращает `None`, а не роняет весь прогон детекции.
